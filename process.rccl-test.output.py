@@ -372,6 +372,7 @@ def analyze_raw_file_errors(raw_texts: dict) -> dict:
     category_totals: dict[str, int] = {}
     clean_count = 0
     timeout_count = 0
+    slurm_count = 0
     error_only_count = 0
 
     for key in sorted(raw_texts.keys()):
@@ -400,24 +401,29 @@ def analyze_raw_file_errors(raw_texts: dict) -> dict:
 
         is_timeout = any("DUE TO TIME LIMIT" in line for line in text.splitlines())
 
-        if errors:
-            status = "TIMEOUT" if is_timeout else "ERROR"
-        elif is_timeout:
-            status = "TIMEOUT"
-        else:
-            status = "OK"
-            clean_count += 1
-
-        if status == "TIMEOUT":
-            timeout_count += 1
-        elif status == "ERROR":
-            error_only_count += 1
-
         file_categories: dict[str, int] = {}
         for e in errors:
             cat = e["category"]
             file_categories[cat] = file_categories.get(cat, 0) + 1
             category_totals[cat] = category_totals.get(cat, 0) + 1
+
+        has_non_slurm_error = any(
+            c for c in file_categories if c != "Slurm"
+        )
+        has_slurm_error = "Slurm" in file_categories
+
+        if has_non_slurm_error:
+            status = "ERROR"
+            error_only_count += 1
+        elif is_timeout:
+            status = "TIMEOUT"
+            timeout_count += 1
+        elif has_slurm_error:
+            status = "SLURM"
+            slurm_count += 1
+        else:
+            status = "OK"
+            clean_count += 1
 
         files.append(
             {
@@ -438,6 +444,7 @@ def analyze_raw_file_errors(raw_texts: dict) -> dict:
         "total_files": len(files),
         "clean_count": clean_count,
         "timeout_count": timeout_count,
+        "slurm_count": slurm_count,
         "error_file_count": error_only_count,
         "by_category": category_totals,
     }
@@ -873,7 +880,7 @@ HTML_DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .stat-card { padding: 24px 36px; border-radius: 12px; border: 1px solid #30363d; background: #161b22; min-width: 160px; text-align: center; }
     .stat-card .num { font-size: 44px; font-weight: bold; }
     .stat-card .label { font-size: 14px; color: #8b949e; text-transform: uppercase; }
-    .num-ok { color: #3fb950; } .num-error { color: #f85149; } .num-timeout { color: #d29922; } .num-total { color: #c9d1d9; }
+    .num-ok { color: #3fb950; } .num-error { color: #f85149; } .num-timeout { color: #d29922; } .num-slurm { color: #a371f7; } .num-total { color: #c9d1d9; }
     .section { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px; margin-bottom: 16px; }
     .var-block { margin-bottom: 14px; }
     .var-name { font-family: monospace; font-size: 13px; color: #d2a8ff; font-weight: bold; margin-bottom: 4px; }
@@ -885,6 +892,7 @@ HTML_DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .cnt-ok { background: rgba(63,185,80,0.2); color: #3fb950; }
     .cnt-err { background: rgba(248,81,73,0.2); color: #f85149; }
     .cnt-timeout { background: rgba(210,153,34,0.2); color: #d29922; }
+    .cnt-slurm { background: rgba(163,113,247,0.2); color: #a371f7; }
     .tbl-controls { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
     .tbl-controls input { padding: 6px 10px; border: 1px solid #30363d; border-radius: 6px; background: #0d1117; color: #c9d1d9; font-size: 12px; width: 220px; }
     .tbl-controls input:focus { outline: none; border-color: #58a6ff; }
@@ -900,8 +908,9 @@ HTML_DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .run-table tr.row-ok td:first-child { border-left: 3px solid #3fb950; }
     .run-table tr.row-error td:first-child { border-left: 3px solid #f85149; }
     .run-table tr.row-timeout td:first-child { border-left: 3px solid #d29922; }
+    .run-table tr.row-slurm td:first-child { border-left: 3px solid #a371f7; }
     .tbl-scroll { overflow-x: auto; max-height: 70vh; overflow-y: auto; }
-    td.td-ok { color: #3fb950; } td.td-error { color: #f85149; } td.td-timeout { color: #d29922; }
+    td.td-ok { color: #3fb950; } td.td-error { color: #f85149; } td.td-timeout { color: #d29922; } td.td-slurm { color: #a371f7; }
     .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.8); z-index: 1000; justify-content: center; align-items: center; }
     .modal-overlay.active { display: flex; }
     .modal { background: #1a1a2e; border: 2px solid #58a6ff; border-radius: 10px; max-width: 90%; max-height: 90%; overflow: hidden; display: flex; flex-direction: column; }
@@ -1062,11 +1071,22 @@ HTML_DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   <div class="section" id="sa-charts-section" style="display:none;">
     <h2>Charts</h2>
-    <div style="margin-bottom:12px;">
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
       <select id="sa-chart-select" style="padding:6px 10px;border:1px solid #30363d;border-radius:6px;background:#0d1117;color:#c9d1d9;font-size:12px;">
         <option value="status-by-node">Status by Node Count (OK / Error / Timeout)</option>
         <option value="fail-by-aws">Error + Timeout by Node Count &amp; AWS</option>
       </select>
+      <span id="sa-chart-toggles-status" style="display:none;">
+        <button class="sa-filter-btn active" data-series="0" style="border-color:#3fb950;color:#3fb950;">OK</button>
+        <button class="sa-filter-btn active" data-series="1" style="border-color:#f85149;color:#f85149;">Error</button>
+        <button class="sa-filter-btn active" data-series="2" style="border-color:#d29922;color:#d29922;">Timeout</button>
+        <button class="sa-filter-btn active" data-series="3" style="border-color:#a371f7;color:#a371f7;">Slurm</button>
+      </span>
+      <span id="sa-chart-toggles-aws" style="display:none;">
+        <button class="sa-filter-btn active" data-series="0" style="border-color:#58a6ff;color:#58a6ff;">AWS on</button>
+        <button class="sa-filter-btn active" data-series="1" style="border-color:#a371f7;color:#a371f7;">AWS off</button>
+        <button class="sa-filter-btn active" data-series="2" style="border-color:#8b949e;color:#8b949e;">AWS unset</button>
+      </span>
     </div>
     <div style="position:relative;max-width:1000px;height:450px;">
       <canvas id="sa-chart-canvas"></canvas>
@@ -1508,6 +1528,7 @@ window._initSummary = function () {
   /* stat cards */
   const statsRow = document.getElementById("sa-stats");
   var toCount = S.timeout_count || 0;
+  var slCount = S.slurm_count || 0;
   function addCard(num, label, cls) {
     statsRow.innerHTML += '<div class="stat-card"><div class="num ' + cls + '">' + num +
       '</div><div class="label">' + label + '</div></div>';
@@ -1515,9 +1536,7 @@ window._initSummary = function () {
   addCard(S.clean_count, "OK", "num-ok");
   addCard(S.error_file_count, "Error", "num-error");
   addCard(toCount, "Timeout", "num-timeout");
-  Object.entries(S.by_category).sort((a,b) => b[1]-a[1]).forEach(function(p) {
-    addCard(p[1], p[0], "num-error");
-  });
+  addCard(slCount, "Slurm", "num-slurm");
   addCard(S.total_files, "Total", "num-total");
 
   /* correlation blocks — group by node_count, NGDRLVL, AWS */
@@ -1533,9 +1552,10 @@ window._initSummary = function () {
     S.files.forEach(function(f) {
       var v = f[V.field];
       var k = v != null ? String(v) : "__null__";
-      if (!vals[k]) vals[k] = { raw: v, ok: 0, err: 0, timeout: 0 };
+      if (!vals[k]) vals[k] = { raw: v, ok: 0, err: 0, timeout: 0, slurm: 0 };
       if (f.status === "OK") vals[k].ok++;
       else if (f.status === "TIMEOUT") vals[k].timeout++;
+      else if (f.status === "SLURM") vals[k].slurm++;
       else vals[k].err++;
     });
     var keys = Object.keys(vals);
@@ -1553,6 +1573,7 @@ window._initSummary = function () {
         (d.ok ? '<span class="cnt cnt-ok">' + d.ok + ' ok</span>' : '') +
         (d.err ? '<span class="cnt cnt-err">' + d.err + ' err</span>' : '') +
         (d.timeout ? '<span class="cnt cnt-timeout">' + d.timeout + ' timeout</span>' : '') +
+        (d.slurm ? '<span class="cnt cnt-slurm">' + d.slurm + ' slurm</span>' : '') +
         '</span></div>';
     });
     html += '</div></div>';
@@ -1589,10 +1610,11 @@ window._initSummary = function () {
     var nodeSet = {};
     S.files.forEach(function(f) {
       var n = f.node_count != null ? f.node_count : "unknown";
-      if (!nodeSet[n]) nodeSet[n] = { ok: 0, err: 0, timeout: 0, awsOn: 0, awsOff: 0, awsUnset: 0 };
+      if (!nodeSet[n]) nodeSet[n] = { ok: 0, err: 0, timeout: 0, slurm: 0, awsOn: 0, awsOff: 0, awsUnset: 0 };
       var b = nodeSet[n];
       if (f.status === "OK") b.ok++;
       else if (f.status === "TIMEOUT") b.timeout++;
+      else if (f.status === "SLURM") b.slurm++;
       else b.err++;
       if (f.status !== "OK") {
         if (f.aws === "on") b.awsOn++;
@@ -1601,31 +1623,50 @@ window._initSummary = function () {
       }
     });
 
-    var labels = Object.keys(nodeSet).sort(function(a, b) {
-      var an = Number(a), bn = Number(b);
-      if (!isNaN(an) && !isNaN(bn)) return an - bn;
-      return String(a).localeCompare(String(b));
-    });
+    var numericKeys = Object.keys(nodeSet).filter(function(k) { return !isNaN(Number(k)); }).map(Number).sort(function(a,b){return a-b;});
+    var hasNonNumeric = Object.keys(nodeSet).some(function(k) { return isNaN(Number(k)); });
+
+    var allX = [];
+    if (numericKeys.length >= 2) {
+      for (var n = numericKeys[0]; n <= numericKeys[numericKeys.length - 1]; n++) {
+        allX.push(n);
+      }
+    } else {
+      allX = numericKeys.slice();
+    }
+    if (hasNonNumeric) allX.push("unknown");
+
+    function pt(x, val) { return { x: x, y: val }; }
+    var empty = { ok: 0, err: 0, timeout: 0, slurm: 0, awsOn: 0, awsOff: 0, awsUnset: 0 };
 
     var datasets;
     if (mode === "status-by-node") {
       datasets = [
-        { label: "OK",      data: labels.map(function(k) { return nodeSet[k].ok; }),      borderColor: "#3fb950", backgroundColor: "rgba(63,185,80,0.15)", tension: 0.3, pointRadius: 5, fill: true },
-        { label: "Error",   data: labels.map(function(k) { return nodeSet[k].err; }),     borderColor: "#f85149", backgroundColor: "rgba(248,81,73,0.15)", tension: 0.3, pointRadius: 5, fill: true },
-        { label: "Timeout", data: labels.map(function(k) { return nodeSet[k].timeout; }), borderColor: "#d29922", backgroundColor: "rgba(210,153,34,0.15)", tension: 0.3, pointRadius: 5, fill: true }
+        { label: "OK",      data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.ok); }),      borderColor: "#3fb950", backgroundColor: "rgba(63,185,80,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false },
+        { label: "Error",   data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.err); }),     borderColor: "#f85149", backgroundColor: "rgba(248,81,73,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false },
+        { label: "Timeout", data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.timeout); }), borderColor: "#d29922", backgroundColor: "rgba(210,153,34,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false },
+        { label: "Slurm",   data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.slurm); }),   borderColor: "#a371f7", backgroundColor: "rgba(163,113,247,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false }
       ];
     } else {
       datasets = [
-        { label: "AWS on",    data: labels.map(function(k) { return nodeSet[k].awsOn; }),    borderColor: "#58a6ff", backgroundColor: "rgba(88,166,255,0.15)", tension: 0.3, pointRadius: 5, fill: true },
-        { label: "AWS off",   data: labels.map(function(k) { return nodeSet[k].awsOff; }),   borderColor: "#a371f7", backgroundColor: "rgba(163,113,247,0.15)", tension: 0.3, pointRadius: 5, fill: true },
-        { label: "AWS unset", data: labels.map(function(k) { return nodeSet[k].awsUnset; }), borderColor: "#8b949e", backgroundColor: "rgba(139,148,158,0.15)", tension: 0.3, pointRadius: 5, fill: true }
+        { label: "AWS on",    data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.awsOn); }),    borderColor: "#58a6ff", backgroundColor: "rgba(88,166,255,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false },
+        { label: "AWS off",   data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.awsOff); }),   borderColor: "#a371f7", backgroundColor: "rgba(163,113,247,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false },
+        { label: "AWS unset", data: allX.map(function(x) { var d = nodeSet[x] || empty; return pt(x, d.awsUnset); }), borderColor: "#8b949e", backgroundColor: "rgba(139,148,158,0.15)", tension: 0.3, pointRadius: 5, fill: true, spanGaps: false }
       ];
+    }
+
+    var useLinear = numericKeys.length > 0 && !hasNonNumeric;
+    var xScale;
+    if (useLinear) {
+      xScale = { type: "linear", title: { display: true, text: "Node Count", color: "#8b949e" }, ticks: { color: "#8b949e", stepSize: 1, callback: function(v) { return Number.isInteger(v) ? v : ""; } }, grid: { color: "#21262d" } };
+    } else {
+      xScale = { type: "category", labels: allX.map(function(x) { return x + " nodes"; }), title: { display: true, text: "Node Count", color: "#8b949e" }, ticks: { color: "#8b949e" }, grid: { color: "#21262d" } };
     }
 
     var ctx = document.getElementById("sa-chart-canvas").getContext("2d");
     saChartInstance = new Chart(ctx, {
       type: "line",
-      data: { labels: labels.map(function(k) { return k + " nodes"; }), datasets: datasets },
+      data: { datasets: datasets },
       options: {
         responsive: true, maintainAspectRatio: false,
         plugins: {
@@ -1634,23 +1675,56 @@ window._initSummary = function () {
             display: true,
             text: mode === "status-by-node" ? "Status by Node Count" : "Error + Timeout by Node Count & AWS",
             color: "#79c0ff", font: { size: 16 }
-          }
+          },
+          tooltip: { callbacks: { title: function(items) { return items[0].raw.x + " nodes"; } } }
         },
         scales: {
-          x: { title: { display: true, text: "Node Count", color: "#8b949e" }, ticks: { color: "#8b949e" }, grid: { color: "#21262d" } },
+          x: xScale,
           y: { title: { display: true, text: "File Count", color: "#8b949e" }, ticks: { color: "#8b949e", stepSize: 1 }, grid: { color: "#21262d" }, beginAtZero: true }
         }
       }
     });
+    applySeriesVisibility();
   }
+
+  var togglesStatus = document.getElementById("sa-chart-toggles-status");
+  var togglesAws = document.getElementById("sa-chart-toggles-aws");
+
+  function activeToggles() {
+    return chartSelect.value === "status-by-node" ? togglesStatus : togglesAws;
+  }
+
+  function updateTogglesVisibility() {
+    togglesStatus.style.display = chartSelect.value === "status-by-node" ? "" : "none";
+    togglesAws.style.display = chartSelect.value === "fail-by-aws" ? "" : "none";
+  }
+
+  function applySeriesVisibility() {
+    if (!saChartInstance) return;
+    activeToggles().querySelectorAll("[data-series]").forEach(function(btn) {
+      var idx = parseInt(btn.getAttribute("data-series"));
+      saChartInstance.setDatasetVisibility(idx, btn.classList.contains("active"));
+    });
+    saChartInstance.update();
+  }
+
+  function onToggleClick(e) {
+    var btn = e.target.closest("[data-series]");
+    if (!btn) return;
+    btn.classList.toggle("active");
+    applySeriesVisibility();
+  }
+  togglesStatus.addEventListener("click", onToggleClick);
+  togglesAws.addEventListener("click", onToggleClick);
 
   btnCharts.addEventListener("click", function() {
     var visible = chartsSection.style.display !== "none";
     chartsSection.style.display = visible ? "none" : "";
     btnCharts.classList.toggle("active", !visible);
-    if (!visible) requestAnimationFrame(buildSaChart);
+    if (!visible) { updateTogglesVisibility(); requestAnimationFrame(buildSaChart); }
   });
   chartSelect.addEventListener("change", function() {
+    updateTogglesVisibility();
     if (chartsSection.style.display !== "none") buildSaChart();
   });
 
@@ -1661,7 +1735,8 @@ window._initSummary = function () {
     '<button class="sa-filter-btn active" data-filter="all">All (' + S.total_files + ')</button>' +
     '<button class="sa-filter-btn" data-filter="OK">OK (' + okCount + ')</button>' +
     '<button class="sa-filter-btn" data-filter="ERROR">Error (' + errCount + ')</button>' +
-    '<button class="sa-filter-btn" data-filter="TIMEOUT">Timeout (' + toCount + ')</button>';
+    '<button class="sa-filter-btn" data-filter="TIMEOUT">Timeout (' + toCount + ')</button>' +
+    '<button class="sa-filter-btn" data-filter="SLURM">Slurm (' + slCount + ')</button>';
 
   var saFilter = "all";
   var saSearch = "";
@@ -1699,8 +1774,8 @@ window._initSummary = function () {
       return saSort.asc ? cmp : -cmp;
     });
     tbody.innerHTML = files.map(function(f, i) {
-      var cls = f.status === "OK" ? "row-ok" : f.status === "TIMEOUT" ? "row-timeout" : "row-error";
-      var tdCls = f.status === "OK" ? "td-ok" : f.status === "TIMEOUT" ? "td-timeout" : "td-error";
+      var cls = f.status === "OK" ? "row-ok" : f.status === "TIMEOUT" ? "row-timeout" : f.status === "SLURM" ? "row-slurm" : "row-error";
+      var tdCls = f.status === "OK" ? "td-ok" : f.status === "TIMEOUT" ? "td-timeout" : f.status === "SLURM" ? "td-slurm" : "td-error";
       var cats = Object.entries(f.categories || {}).map(function(p) {
         return '<span style="color:' + catColor(p[0]) + ';">' + esc(p[0]) + '(' + p[1] + ')</span>';
       }).join(" ");
@@ -1981,14 +2056,20 @@ def main() -> None:
         "--html",
         nargs="?",
         const="rccl_perf_data_lockhart.html",
-        default=None,
+        default="rccl_perf_data_lockhart.html",
         metavar="OUTPUT.html",
         help=(
-            "After loading, write a self-contained HTML report with data tables and "
-            "interactive charts (filters: node count, AWS, NGDRLVL, test name, message size). "
+            "Write a self-contained HTML report (default: on). "
             "With no path, writes rccl_perf_data_lockhart.html. "
             "``.html`` is added if the path has no such extension. Uses Chart.js from a CDN."
         ),
+    )
+    parser.add_argument(
+        "--no-html",
+        action="store_const",
+        const=None,
+        dest="html",
+        help="Disable HTML output.",
     )
     parser.add_argument(
         "--node-count-column",
